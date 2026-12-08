@@ -46,6 +46,57 @@ suite("test_paimon_count", "p0,external") {
             qt_deletion_vector_count """ select count(*) from deletion_vector_parquet; """
         }
 
+        // All "RowsRead" counter values of one query profile (counters are reported as
+        // "CounterName: value", possibly with a parenthesized raw form).
+        def profileCounterValues = { String profileText, String counterName ->
+            def values = []
+            def matcher = profileText =~ ("(?m)^\\s*(?:-\\s*)?" +
+                    java.util.regex.Pattern.quote(counterName) + ":\\s+([^\\n]+)")
+            while (matcher.find()) {
+                String valueText = matcher.group(1).toString()
+                def exact = valueText =~ /\(([0-9,]+)\)/
+                String rawValue
+                if (exact.find()) {
+                    rawValue = exact.group(1)
+                } else {
+                    def number = valueText =~ /([0-9,]+)/
+                    rawValue = number.find() ? number.group(1) : null
+                }
+                if (rawValue != null) {
+                    values.add(Long.parseLong(rawValue.replace(",", "")))
+                }
+            }
+            return values
+        }
+
+        // A table-level count(*) pushdown answers from the table metadata: the reader
+        // fabricates the input rows for the upper aggregate in memory, so no rows are
+        // read from storage and the profile's RowsRead must stay 0 (RowsRead feeds the
+        // query's ScanRows in the audit log; a metadata-only count must not look like a
+        // full scan of the table).
+        def test_count_pushdown_rows_read_is_zero = { String force ->
+            sql """ set force_jni_scanner=${force} """
+            String tag = "paimon_count_rows_read_" + UUID.randomUUID().toString()
+            profile(tag) {
+                run {
+                    sql """ /* ${tag} */ select count(*) from append_table; """
+                    // Scanner-close profile counters are populated asynchronously after
+                    // the query returns; give the close path a moment before reading it.
+                    Thread.sleep(5000)
+                }
+                check { profileString, exception ->
+                    if (exception != null) {
+                        throw exception
+                    }
+                    def rowsRead = profileCounterValues(profileString, "RowsRead")
+                    logger.info("count pushdown (force_jni_scanner=${force}) RowsRead: ${rowsRead}")
+                    assertTrue(rowsRead.isEmpty() || rowsRead.sum() == 0L,
+                            "count(*) pushdown must not report fabricated metadata rows as " +
+                                    "RowsRead/ScanRows, got ${rowsRead} from profile:\n${profileString}")
+                }
+            }
+        }
+
         def test_table_count_push_down = { String force ->
             sql """ set force_jni_scanner=${force} """
             explain {
@@ -66,6 +117,8 @@ suite("test_paimon_count", "p0,external") {
         test_cases("true")
         test_table_count_push_down("false")
         test_table_count_push_down("true")
+        test_count_pushdown_rows_read_is_zero("false")
+        test_count_pushdown_rows_read_is_zero("true")
     } finally {
         sql """set force_jni_scanner=false"""
     }

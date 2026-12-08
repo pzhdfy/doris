@@ -194,8 +194,16 @@ Status Scanner::get_block(RuntimeState* state, Block* block, bool* eof) {
                     DCHECK(block->rows() == 0);
                     break;
                 }
-                _num_rows_read += block->rows();
-                _num_byte_read += block->allocated_bytes();
+                // Rows fabricated from metadata (aggregate COUNT pushdown answers
+                // from the table's or file's row count without reading storage) must
+                // not be reported as scanned rows: RowsRead feeds the query's
+                // ScanRows in the audit log and profile, and a metadata-only count
+                // query would otherwise look like a full scan of the table. See
+                // count_read_rows() for who turns this off.
+                if (count_read_rows()) {
+                    _num_rows_read += block->rows();
+                    _num_byte_read += block->allocated_bytes();
+                }
             }
 
             // 2. Filter the output block finally.

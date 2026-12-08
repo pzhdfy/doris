@@ -158,6 +158,17 @@ public:
     std::string get_name() override { return FileScannerV2::NAME; }
     // A selected range can fail validation before prepare_split() starts.
     std::string get_current_scan_range_name() override { return _current_range.path; }
+
+    // The active split's rows are fabricated from its metadata count (aggregate
+    // COUNT pushdown at table or file level) exactly while the reader reports
+    // it: those rows never came from storage, so they must not feed the
+    // RowsRead profile counter, from which the FE derives the query's ScanRows.
+    // Counted per block: a scanner keeps charging normally once it moves on to
+    // a split that really scans rows.
+    bool count_read_rows() const override {
+        return !_table_reader->current_split_uses_metadata_count();
+    }
+
     void update_realtime_counters() override;
 
 protected:

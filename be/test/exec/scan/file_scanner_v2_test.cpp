@@ -257,6 +257,83 @@ public:
     Status read_status;
 };
 
+// Emits exactly one block of `row_count` rows, then EOF, and reports a
+// configurable metadata-count marker, mirroring how the count-pushdown readers
+// fabricate rows from the table's or file's row count.
+class MetadataCountGateReader final : public format::TableReader {
+public:
+    Status prepare_split(const format::SplitReadOptions&) override { return Status::OK(); }
+    Status get_block(Block* block, bool* eof) override {
+        if (emitted) {
+            *eof = true;
+            return Status::OK();
+        }
+        emitted = true;
+        auto type = std::make_shared<DataTypeInt32>();
+        auto column = type->create_column();
+        column->insert_many_defaults(row_count);
+        block->insert(ColumnWithTypeAndName(std::move(column), type, "count_placeholder"));
+        *eof = false;
+        return Status::OK();
+    }
+    bool current_split_uses_metadata_count() const override { return uses_metadata_count; }
+
+    bool uses_metadata_count = false;
+    int row_count = 5;
+    bool emitted = false;
+};
+
+TEST(FileScannerV2Test, MetadataCountFabricatedRowsAreNotReadRows) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("metadata_count_read_rows");
+    ObjectPool pool;
+    TDescriptorTable thrift_descriptors;
+    TTupleDescriptor tuple;
+    tuple.__set_id(0);
+    thrift_descriptors.tupleDescriptors.push_back(tuple);
+    DescriptorTbl* descriptors = nullptr;
+    ASSERT_TRUE(DescriptorTbl::create(&pool, thrift_descriptors, &descriptors).ok());
+    TPlanNode plan;
+    plan.__set_node_id(0);
+    plan.__set_node_type(TPlanNodeType::FILE_SCAN_NODE);
+    plan.__set_limit(-1);
+    plan.__set_row_tuples({0});
+    TFileScanNode scan;
+    scan.__set_tuple_id(0);
+    plan.__set_file_scan_node(scan);
+    FileScanOperatorX parent(&pool, plan, 0, *descriptors, 1);
+    FileScanLocalState local_state(&state, &parent);
+    // Scanner::get_block times through the local state's counters; the
+    // operator-level _init_profile is not run in this test.
+    local_state._scan_timer = ADD_TIMER(&profile, "GetNextTime");
+    local_state._filter_timer = ADD_TIMER(&profile, "FilterTime");
+
+    for (const auto [fabricated, expected_rows_read] :
+         std::vector<std::pair<bool, int64_t>> {{true, 0}, {false, 5}}) {
+        auto reader = std::make_unique<MetadataCountGateReader>();
+        reader->uses_metadata_count = fabricated;
+        TFileScanRangeParams params;
+        params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+        FileScannerV2 scanner(&state, &profile, std::move(reader));
+        scanner._params = &params;
+        scanner._io_ctx = std::make_shared<io::IOContext>();
+        scanner._local_state = &local_state;
+        scanner._has_prepared_split = true;
+        // The default Scanner limit of 1 would flip eos after the first block; the
+        // production operator sets the real limit before open.
+        scanner._limit = -1;
+        scanner._output_tuple_desc = descriptors->get_tuple_descriptor(0);
+        Block block;
+        bool eos = false;
+        ASSERT_TRUE(scanner.get_block(&state, &block, &eos).ok()) << "fabricated=" << fabricated;
+        EXPECT_EQ(5, block.rows()) << "fabricated=" << fabricated;
+        // Fabricated metadata-count rows still flow to the upper aggregate
+        // (block rows above) but must not be reported as read from storage;
+        // genuinely scanned rows keep feeding the read-row statistics.
+        EXPECT_EQ(expected_rows_read, scanner.get_rows_read()) << "fabricated=" << fabricated;
+    }
+}
+
 TEST(FileScannerV2Test, ReaderErrorsRetainCurrentPathAndOrcContext) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     RuntimeProfile profile("file_error_context");

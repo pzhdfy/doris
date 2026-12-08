@@ -99,6 +99,16 @@ public:
     // eg, for file scanner, return the current file path.
     virtual std::string get_current_scan_range_name() { return "not implemented"; }
 
+    // Whether the rows this scanner emits should feed read-row statistics
+    // (_num_rows_read and the RowsRead profile counter, which the FE folds into the
+    // query's ScanRows). False while the active split's rows are fabricated from
+    // metadata — aggregate COUNT pushdown answers from the table's or file's row
+    // count without reading storage, so its blocks must not be reported as scanned
+    // rows (a metadata-only count would otherwise look like a full scan in the
+    // profile and the audit log). Consulted per block, so a scanner alternating
+    // between metadata-count and real splits charges each kind correctly.
+    virtual bool count_read_rows() const { return true; }
+
 #ifdef BE_TEST
     static uint64_t TEST_build_condition_cache_digest(uint64_t seed,
                                                       const VExprContextSPtrs& conjuncts);
