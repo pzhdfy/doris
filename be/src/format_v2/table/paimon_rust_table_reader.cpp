@@ -45,6 +45,7 @@
 #include "exprs/vslot_ref.h"
 #include "format/table/paimon/paimon_table_descriptor.h"
 #include "format_v2/column_mapper.h"
+#include "format_v2/table/paimon_rust_mem_registry.h"
 #include "format_v2/table/paimon_rust_predicate_converter.h"
 #include "runtime/descriptors.h"
 #include "runtime/file_scan_profile.h"
@@ -97,6 +98,17 @@ PAIMON_OWNED(error, paimon_error_free);
 
 namespace {
 constexpr const char* VALUE_KIND_FIELD = "_VALUE_KIND";
+
+// paimon-rust's ResourceExhausted code (bindings/c error.rs). It is the
+// admission scheme's only enforcement exit: when a resource context is
+// attached, rust admits every row group against the context's reservation
+// estimate BEFORE the IO and refuses the read (rather than allocating first
+// and being cancelled afterwards) when the estimate would exceed the
+// context's limit. The same code is used by the FFI write backend
+// (ffi_paimon_write_backend.cpp). It must fail the query -- not end the
+// stream as a benign EOF -- so an over-limit result can never pass as a
+// complete one.
+constexpr int32_t kPaimonErrorResourceExhausted = 6;
 
 // One Arrow batch (schema + array containers). Owning it requires a two-step
 // teardown that the unique_ptr deleters above can't express: first invoke the
@@ -333,7 +345,13 @@ struct PaimonRustTableReader::PaimonHandles {
 
 PaimonRustTableReader::PaimonRustTableReader() = default;
 
-PaimonRustTableReader::~PaimonRustTableReader() = default;
+PaimonRustTableReader::~PaimonRustTableReader() {
+    // close() normally unregistered already; idempotent. A reader torn down
+    // without close (an error path that skipped the scanner's close) must
+    // still drop its registry entry -- otherwise the entry would linger for
+    // the rest of the process.
+    PaimonRustMemRegistry::instance()->unregister_reader(_mem_entry);
+}
 
 Status PaimonRustTableReader::init(format::TableReadOptions&& options) {
     RETURN_IF_ERROR(format::TableReader::init(std::move(options)));
@@ -349,6 +367,22 @@ Status PaimonRustTableReader::init(format::TableReadOptions&& options) {
         // of _ctz, so NTZ wall-clock semantics are preserved.
         DORIS_CHECK(_runtime_state != nullptr);
         _ctz = _runtime_state->timezone_obj();
+#ifndef BE_TEST
+        // Register this reader with the per-query memory registry: one
+        // resource context per query, shared by every paimon-rust scanner of
+        // the query and carrying the query's memory limit. The context is
+        // attached to the read builder in _open_split_reader, and paimon-rust
+        // then admits row groups against it BEFORE the IO -- an over-limit
+        // admission fails the read with code kPaimonErrorResourceExhausted
+        // (surfaced as MemoryLimitExceeded), instead of an
+        // allocate-first-observe-later window. The reserved bytes are
+        // published into the query MemTracker at block boundaries
+        // (_publish_reserved_delta) and on close. Skipped under BE_TEST: the
+        // test RuntimeState has no query context, and the reader runs
+        // without admission control there.
+        _mem_entry = PaimonRustMemRegistry::instance()->register_reader(
+                _runtime_state->get_query_ctx_weak());
+#endif
         if (_scanner_profile != nullptr) {
             file_scan_profile::ensure_hierarchy(_scanner_profile);
             _rust_total_time = ADD_CHILD_TIMER(_scanner_profile, "PaimonRustReader",
@@ -408,6 +442,23 @@ Status PaimonRustTableReader::prepare_split(const format::SplitReadOptions& opti
     return Status::OK();
 }
 
+void PaimonRustTableReader::_publish_reserved_delta() {
+    // No entry (BE_TEST, or the context could not be created): nothing was
+    // admitted, nothing to publish. An expected state, not an error.
+    if (_mem_entry == nullptr) {
+        return;
+    }
+    const int64_t delta = claim_paimon_mem_delta(_mem_entry);
+    if (delta == 0) {
+        return;
+    }
+    // Positive: row-group reservations admitted since the last publication.
+    // Negative: reservations released back. Both charge the tracker to the
+    // reserved truth; consume is an atomic add on the query's own tracker,
+    // so the charge is attribution-exact whichever thread runs the scanner.
+    _runtime_state->query_mem_tracker()->consume(delta);
+}
+
 Status PaimonRustTableReader::get_block(Block* block, bool* eos) {
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.exec_timer);
@@ -448,8 +499,17 @@ Status PaimonRustTableReader::get_block(Block* block, bool* eos) {
                 next = paimon_record_batch_reader_next(_handles->reader.get());
             }
             if (next.error != nullptr) {
-                return Status::InternalError("paimon-rust read batch failed: {}",
-                                             consume_error(next.error));
+                // Read the code before consuming: consume_error frees the FFI
+                // error. An admission refusal (the query's resource context
+                // rejected a row-group reservation as over-limit) fails the
+                // query rather than ending the stream as a benign EOF, so an
+                // over-limit result can never pass as a complete one.
+                const int32_t code = next.error->code;
+                const std::string detail = consume_error(next.error);
+                if (code == kPaimonErrorResourceExhausted) {
+                    return Status::MemoryLimitExceeded("paimon-rust read batch failed: {}", detail);
+                }
+                return Status::InternalError("paimon-rust read batch failed: {}", detail);
             }
             // End of stream: both pointers are null.
             if (next.batch.array == nullptr && next.batch.schema == nullptr) {
@@ -470,6 +530,13 @@ Status PaimonRustTableReader::get_block(Block* block, bool* eos) {
             }
             _pending_record_batch = std::move(import_result).ValueUnsafe();
             _pending_record_batch_offset = 0;
+            // Block boundary: the reservation moved inside the next() call
+            // that produced this batch (row groups admitted against the
+            // query's resource context), so publish the change now. A reader
+            // blocked inside one long next() publishes nothing until it
+            // returns -- a documented limitation; the admission itself is
+            // still enforced inside rust for the whole duration.
+            _publish_reserved_delta();
             if (_pending_record_batch->num_rows() == 0) {
                 _pending_record_batch.reset();
                 continue;
@@ -519,6 +586,12 @@ Status PaimonRustTableReader::close() {
         _close_split_reader();
         _close_table();
     }
+    // Drop this reader's share of the query's registry entry; for the last
+    // reader of the query it publishes the final reserved delta and removes
+    // the entry. Safe with the split pipeline already closed above (the C
+    // bindings clone the context, so nothing dangling is touched).
+    // Idempotent with the destructor's unregister.
+    PaimonRustMemRegistry::instance()->unregister_reader(_mem_entry);
     return format::TableReader::close();
 }
 
@@ -694,6 +767,26 @@ Status PaimonRustTableReader::_open_split_reader() {
     }
     _handles->read_builder.reset(rb_res.read_builder);
 
+    // Attach the query's shared resource context (admission budget) before
+    // any read is built from this builder: paimon-rust then admits its row
+    // groups against the context's reservation estimate BEFORE the IO, and
+    // an over-limit admission fails the stream with
+    // kPaimonErrorResourceExhausted (mapped to MemoryLimitExceeded at the
+    // stream exits below). The C bindings clone the context, so the
+    // per-split builder lifetime does not constrain the per-query one.
+    // Null under BE_TEST or when the context could not be created: the
+    // reader then runs without admission control, as documented at
+    // registration. The vector-search builder (_open_vector_split_reader)
+    // cannot attach one: paimon-rust has no with-resources variant for it,
+    // so vector searches stay unaccounted.
+    if (_mem_entry != nullptr && _mem_entry->context != nullptr) {
+        if (paimon_error* res_err = paimon_read_builder_with_resources(_handles->read_builder.get(),
+                                                                       _mem_entry->context.get())) {
+            return Status::InternalError("paimon-rust attach resource context failed: {}",
+                                         consume_error(res_err));
+        }
+    }
+
     // Fold column casing on the Rust side so FE-normalized lowercase names
     // resolve against tables with mixed-case column definitions.
     if (paimon_error* case_err =
@@ -734,19 +827,30 @@ Status PaimonRustTableReader::_open_split_reader() {
 }
 
 Status PaimonRustTableReader::_open_arrow_reader(size_t num_splits) {
-    // 6. Open the arrow stream over the plan.
+    // 6. Open the arrow stream over the plan. Both exits can also carry the
+    // admission refusal (kPaimonErrorResourceExhausted) when the query's
+    // resource context rejects the initial reservation; map it to
+    // MemoryLimitExceeded like the batch exit above.
     paimon_result_new_read read_res = paimon_read_builder_new_read(_handles->read_builder.get());
     if (read_res.error != nullptr) {
-        return Status::InternalError("paimon-rust new read failed: {}",
-                                     consume_error(read_res.error));
+        const int32_t code = read_res.error->code;
+        const std::string detail = consume_error(read_res.error);
+        if (code == kPaimonErrorResourceExhausted) {
+            return Status::MemoryLimitExceeded("paimon-rust new read failed: {}", detail);
+        }
+        return Status::InternalError("paimon-rust new read failed: {}", detail);
     }
     _handles->table_read.reset(read_res.read);
 
     paimon_result_record_batch_reader rdr_res = paimon_table_read_to_arrow(
             _handles->table_read.get(), _handles->plan.get(), /*offset=*/0, /*length=*/num_splits);
     if (rdr_res.error != nullptr) {
-        return Status::InternalError("paimon-rust open arrow reader failed: {}",
-                                     consume_error(rdr_res.error));
+        const int32_t code = rdr_res.error->code;
+        const std::string detail = consume_error(rdr_res.error);
+        if (code == kPaimonErrorResourceExhausted) {
+            return Status::MemoryLimitExceeded("paimon-rust open arrow reader failed: {}", detail);
+        }
+        return Status::InternalError("paimon-rust open arrow reader failed: {}", detail);
     }
     _handles->reader.reset(rdr_res.reader);
     return Status::OK();

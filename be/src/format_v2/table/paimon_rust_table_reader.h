@@ -39,6 +39,16 @@ namespace arrow {
 class RecordBatch;
 }
 
+namespace doris {
+// Defined in paimon_rust_mem_registry.h, which pulls the paimon-rust C header
+// into every including TU; forward-declared here so this widely-included
+// reader header (see the PaimonHandles comment for the same convention)
+// stays free of it. The out-of-line destructor defined in the .cpp (where
+// the registry header is included) allows the shared_ptr of this incomplete
+// type as a member.
+struct PaimonRustMemEntry;
+} // namespace doris
+
 namespace doris::format::paimon {
 
 // Reads one FE-planned Paimon DataSplit per split through the paimon-rust C
@@ -244,10 +254,25 @@ private:
 
     // Base64-decode the FE-planned split into the raw serialized DataSplit bytes.
     Status _decode_split_bytes(std::string* out) const;
+    // Publish the change in this query's paimon-rust reserved bytes since the
+    // last publication into the query MemTracker. Called at block boundaries
+    // (each newly arrived rust batch) and from the close path, so the query
+    // tracker reflects the admission reservations while the read runs.
+    void _publish_reserved_delta();
     // Projected column names the rust reader actually reads (partition keys are
     // excluded; they are materialized from split metadata, not from arrow).
     std::vector<std::string> _build_read_columns() const;
     std::unique_ptr<PaimonHandles> _handles; // cached table + per-split pipeline
+    // This query's paimon-rust memory admission state, shared by every
+    // paimon-rust reader of the same query (one resource context carrying
+    // the query's memory limit; rust admits row groups against it before
+    // the IO and an over-limit admission fails the read, surfaced by the
+    // .cpp as MemoryLimitExceeded). Registered in init(), dropped in
+    // close(); the reserved bytes are published into the query MemTracker
+    // at block boundaries and on close. Null under BE_TEST and when the
+    // context could not be created (the reader then runs without admission
+    // control).
+    std::shared_ptr<::doris::PaimonRustMemEntry> _mem_entry;
     std::shared_ptr<arrow::RecordBatch> _pending_record_batch;
     size_t _pending_record_batch_offset = 0;
     // Identity of the opened table so consecutive splits reuse the handle.
